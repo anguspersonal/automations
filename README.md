@@ -1,82 +1,84 @@
 # automations
 
-A minimal Node.js web application with  lightweight HTTP service intended to support small personal automations (e.g. Notion database automations calling a webhook to fetch a fun sprint name).
+A lightweight Node.js / Express automation service for personal operational workflows — starting with a signed **Notion webhook API** that assigns deterministic sprint names to newly created Sprint pages.
 
-# nodejs
+## Architecture Overview
 
-![static-site](public/images/static-site.png)
+- **Single service, integration-grouped routes** ([ADR01](docs/ADR01-service-boundaries.md)): one deployable HTTP service with versioned, integration-scoped prefixes (e.g. `/v1/notion/*`).
+- **Fast-ack webhook ingestion + async write-back** ([ADR02](docs/ADR02-notion-sprint-name-webhooks.md)): `POST /v1/notion/webhook` verifies `X-Notion-Signature` (HMAC-SHA256 with constant-time comparison), acknowledges immediately with `200 { "ok": true }`, and queues Notion API page retrieval and updates via an in-process async job queue (`lib/async-jobs.js`).
+- **Deterministic sprint-name generator** (`lib/name-generator.js`): hashes `seed + generatorVersion` with SHA-256 and maps slices into curated adjective/noun wordlists (`lib/wordlists.js`) to produce repeatable, idempotent names (e.g. `Sprint elegant-mercy - 2026_W04`).
+- **Property-based testing** (`lib/name-generator.property.test.js`): uses Jest and `fast-check` to verify determinism across arbitrary non-empty seeds.
 
-For a step-by-step guide to deploying on [Railway](https://railway.app/?referralCode=alphasec), see [this](https://alphasec.io/how-to-deploy-a-nodejs-app-on-railway/) post, or click the button below.
+## Project Structure
 
-[![Deploy on Railway](https://railway.app/button.svg)](https://railway.app/new/template/Abo1zu?referralCode=alphasec)
-
-
-
-## Intended shape
-
-- One deploy (Railway) with many endpoints.
-- Endpoints grouped by integration (e.g. `/v1/notion/*`, `/v1/google/*`).
-- Simple header-based auth per integration.
-- Fast, deterministic responses (idempotent) to handle retries.
-
-## Notion: Sprint name webhook
-
-### Endpoints
-
-**Webhook subscription (updates Notion page):** `POST /v1/notion/webhook`
-
-### Webhook subscription endpoint (`POST /v1/notion/webhook`)
-
-This endpoint is designed for **Notion webhook subscriptions** (e.g. `page.created`). It responds quickly with `200` and then updates the triggering Notion page via the Notion API in the background.
-
-#### Webhook setup (Notion UI)
-
-- In your Notion integration settings, create a webhook subscription pointing to:
-  - `POST /v1/notion/webhook`
-- Subscribe to at least `page.created`.
-
-#### Seed
-
-Seed is derived from the newly-created page:
-
-- If the page title already contains a seed like `YYYY_WNN`, it will be used.
-- Otherwise, the service computes the current ISO week seed (e.g. `2026_W04`) from the webhook timestamp.
-
-#### Success response (200)
-
-```json
-{ "ok": true }
+```text
+.
+├── app.js                                # Express app setup, raw-body capture, and routing
+├── config/env.js                         # Environment variable accessors and validation
+├── routes/
+│   ├── index.js                          # Root / health routes
+│   └── v1/notion/
+│       ├── index.js                      # Notion router + observability/debug middleware
+│       └── webhook.js                    # Signature verification, seed extraction, async write-back
+├── lib/
+│   ├── name-generator.js                 # SHA-256 deterministic sprint-name generator
+│   ├── name-generator.property.test.js   # Jest + fast-check property-based tests
+│   ├── wordlists.js                      # Curated adjective and noun lists
+│   ├── notion-api.js                     # Notion REST API client (retrieve/update pages)
+│   ├── async-jobs.js                     # Bounded in-process background job queue
+│   └── logging.js                        # Structured request & debug logging middleware
+└── docs/
+    ├── ADR01-service-boundaries.md       # Single service vs. split service boundaries
+    ├── ADR02-notion-sprint-name-webhooks.md  # Webhook subscription architecture
+    └── NotionDocs/                       # Notion API reference notes
 ```
 
-#### Error responses (4xx/5xx)
+## Notion Sprint-Name Webhook
 
-For webhook deliveries, the endpoint returns `401` only for invalid signatures (when configured). Other failures are logged and the endpoint still returns `200` to avoid webhook retries.
+### Endpoint
 
-#### Notion update behavior
+`POST /v1/notion/webhook`
 
-The background job computes the sprint title as:
+1. **Subscription verification**: handles Notion's initial `verification_token` handshake payload.
+2. **Signature validation**: validates `X-Notion-Signature` (`sha256=<hmac>`) against raw request bytes using `crypto.timingSafeEqual` when `NOTION_WEBHOOK_VERIFICATION_TOKEN` is configured; returns `401` on mismatch.
+3. **Database filtering**: filters `page.created` events to `NOTION_SPRINTS_DATABASE_ID` or `NOTION_SPRINTS_DATA_SOURCE_ID` when configured.
+4. **Seed resolution**: reads the seed from `NOTION_SPRINT_SEED_PROPERTY` or the page title if formatted as `YYYY_WNN`; otherwise derives the ISO week seed (e.g. `2026_W04`) from the event timestamp.
+5. **Idempotent page update**: formats `Sprint <adjective>-<noun> - <seed>` and updates `NOTION_SPRINT_NAME_PROPERTY` (plus optional slug and generator-version properties, skipping already-processed pages when the version matches).
 
-- `Sprint <generated-slug> - <seed>` (e.g. `Sprint elegant-mercy - 2026_W04`)
+### Environment Variables
 
-and writes it to the Notion page title property named by `NOTION_SPRINT_NAME_PROPERTY` (default `Sprint Name`).
+| Variable | Required | Default | Purpose |
+| --- | --- | --- | --- |
+| `PORT` | No | `3000` | HTTP server port |
+| `NOTION_API_TOKEN` | Yes (async updates) | — | Notion integration token for retrieving and updating pages |
+| `NOTION_WEBHOOK_VERIFICATION_TOKEN` | Recommended | — | Shared secret for verifying `X-Notion-Signature` |
+| `NOTION_SPRINTS_DATABASE_ID` | Recommended | — | Restrict webhook processing to a specific Notion database |
+| `NOTION_SPRINTS_DATA_SOURCE_ID` | No | — | Alternative parent filter for Notion data sources |
+| `NOTION_VERSION` | No | `2022-06-28` | Notion API version header (overridden by event `api_version` when present) |
+| `NOTION_SPRINT_NAME_PROPERTY` | No | `Sprint Name` | Target Notion title property |
+| `NOTION_SPRINT_SEED_PROPERTY` | No | — | Optional Notion property to read the `YYYY_WNN` seed from |
+| `NOTION_SPRINT_SLUG_PROPERTY` | No | — | Optional `rich_text` property to store the generated slug |
+| `NOTION_SPRINT_GENERATOR_VERSION_PROPERTY` | No | — | Optional `rich_text` property for idempotency tracking |
+| `GENERATOR_VERSION` | No | `1.0.0` | Version salt included in the SHA-256 name hash |
+| `DEBUG_NOTION_REQUESTS` | No | `false` | Enables verbose incoming Notion request logging when truthy |
 
-### Environment variables
+## Local Setup & Testing
 
-- `NOTION_API_TOKEN` (required for async): Notion API token used to update pages in the background
-- `NOTION_VERSION` (optional, default `2022-06-28`): Notion API version header
-- `NOTION_SPRINT_NAME_PROPERTY` (optional, default `Sprint Name`): the Notion title property to write the sprint title into
-- `NOTION_SPRINT_SLUG_PROPERTY` (optional): if set, also writes the slug into this property (rich_text)
-- `NOTION_SPRINT_GENERATOR_VERSION_PROPERTY` (optional): if set, also writes the generator version into this property (rich_text)
-- `NOTION_WEBHOOK_VERIFICATION_TOKEN` (recommended): used to validate `X-Notion-Signature`
-- `NOTION_SPRINTS_DATABASE_ID` (recommended): only process webhook events for this database id
-- `NOTION_SPRINTS_DATA_SOURCE_ID` (optional): alternative filter for newer Notion data sources
-- `NOTION_SPRINT_SEED_PROPERTY` (optional): if set, read the seed from this page property name
-- `GENERATOR_VERSION` (optional, default `"1.0.0"`): version identifier for deterministic name generation
+```bash
+# Install dependencies
+npm ci
 
-## Architecture decisions
+# Run syntax lint checks
+npm run lint
 
-- ADR01 (service boundaries): `docs/ADR01-service-boundaries.md`
- - ADR02 (Notion sprint naming via webhooks): `docs/ADR02-notion-sprint-name-webhooks.md`
+# Run Jest unit & property-based tests (fast-check)
+npm test
 
+# Start the server locally
+npm start
+```
 
+## Architecture Decision Records
 
+- [ADR01: Service boundaries for personal automations](docs/ADR01-service-boundaries.md)
+- [ADR02: Notion sprint name automation via webhook subscriptions](docs/ADR02-notion-sprint-name-webhooks.md)
